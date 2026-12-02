@@ -776,15 +776,43 @@ int32_t WriteExtensions(const std::string& list, char* names, uint32_t* size) {
     return vr::kSuccess;
 }
 
+// The framebuffer area one density map texel covers: the driver's minFragmentDensityTexelSize
+// (Quest 3: 16x16; the Steam Frame's turnip: 32x32). A map made for a smaller texel than the
+// driver's is read stretched from the framebuffer's origin: on the Frame, a 16x16 map put the
+// full-density centre past the top right of each view. 16x16 if the driver can't be asked.
+VkExtent2D FdmTexelSize() {
+    static VkExtent2D size = { 0, 0 };
+    if (size.width) return size;
+    if (!g.hasFdm || !g.vkInstance || !g.vkPhysical) return { 16, 16 };   // not cached: Vulkan isn't set up yet
+    size = { 16, 16 };
+    auto get2 = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(g.vkInstance, "vkGetPhysicalDeviceProperties2KHR");
+    if (!get2) get2 = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(g.vkInstance, "vkGetPhysicalDeviceProperties2");
+    if (!get2) {
+        LOGE("density map texel size: no vkGetPhysicalDeviceProperties2, %ux%u assumed", size.width, size.height);
+        return size;
+    }
+    VkPhysicalDeviceFragmentDensityMapPropertiesEXT fdm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    props.pNext = &fdm;
+    get2(g.vkPhysical, &props);
+    if (fdm.minFragmentDensityTexelSize.width && fdm.minFragmentDensityTexelSize.height)
+        size = fdm.minFragmentDensityTexelSize;
+    LOG("density map texel size: %ux%u (driver: min %ux%u, max %ux%u)", size.width, size.height,
+        fdm.minFragmentDensityTexelSize.width, fdm.minFragmentDensityTexelSize.height,
+        fdm.maxFragmentDensityTexelSize.width, fdm.maxFragmentDensityTexelSize.height);
+    return size;
+}
+
 // One foveation map per swapchain image: R8G8_UNORM (the format Echo views it as), a
-// 2-layer array like the eye buffers, one texel per 16x16 pixels (the Quest 3's density
-// texel size). Echo renders every frame with it as its fragment density map: what VrApi's
-// fixed foveation was on Quest. FillFoveationMaps writes the pattern (FoveationLevel).
+// 2-layer array like the eye buffers, one texel per FdmTexelSize pixels. Echo renders every
+// frame with it as its fragment density map: what VrApi's fixed foveation was on Quest.
+// FillFoveationMaps writes the pattern (FoveationLevel).
 void FillFoveationMaps(Swapchain* s);
 std::string FoveationLevel();
 void CreateFoveationMaps(Swapchain* s) {
-    s->fdmWidth = (uint32_t)(s->width + 15) / 16;
-    s->fdmHeight = (uint32_t)(s->height + 15) / 16;
+    VkExtent2D texel = FdmTexelSize();
+    s->fdmWidth = ((uint32_t)s->width + texel.width - 1) / texel.width;
+    s->fdmHeight = ((uint32_t)s->height + texel.height - 1) / texel.height;
     VkPhysicalDeviceMemoryProperties mem;
     vkGetPhysicalDeviceMemoryProperties(g.vkPhysical, &mem);
     for (size_t i = 0; i < s->images.size(); ++i) {
