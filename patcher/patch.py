@@ -98,6 +98,17 @@ FRAME_CODE_PATCHES = [
     # (`mov x8, xzr` -> `mov x8, x21`); a successful reservation (Quest) still replaces it.
     ("gives Echo's uploader the render queue when the driver has only one",
      "e8274091" "08010b91" "158560f9" "e8031faa" "7f060031" "b5af05f9" "c0010054", 12, "e80315aa"),
+    # Echo's android_main makes its heaps at fixed sizes, from constants that sit together in
+    # libr15.so: kSystemMemoryAndroid 400 MiB, then the Gpu (512), Resource (320), GpuResource
+    # (128), Texture (50) and Paged (128) heaps. On a Steam Frame the System heap was full about
+    # 20 s into a lobby (399 MB used, 2-3 MB available, CElephantAllocator), so every player's
+    # cosmetics failed to allocate (1.24 MB each) and weren't drawn; nevr-runtime raises it only in
+    # its "combat" builds. The Frame has 16 GB: 800 MiB. (Echo's heaps are reserved, not filled:
+    # its resident memory stayed near 1.1 GB, under their 1.6 GB total.)
+    # (The runtime can't do this: Echo's Java loads libvrapi.so on its own, before libr15.so.)
+    ("gives Echo's System heap 800 MiB (was 400, full in busy lobbies)",
+     "0000001900000000" "0000002000000000" "0000001400000000" "0000000800000000" "0000200300000000"
+     "0000000800000000", 0, "0000003200000000"),
 ]
 # The same, in Echo's OVR provider (libpnsovr.so). Echo's voice chat reads the microphone once
 # per game update (CR15NetVoipBroadcasterCS::UpdateRecord), at most MicAvailable() samples, and

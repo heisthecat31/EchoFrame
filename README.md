@@ -189,7 +189,13 @@ a table whose growth asks the allocator for room and never checks the answer, so
 out of memory (full lobbies, seen on Quest) it wrote the new entry at address 0 and crashed.
 The guard takes that growth function's slot in `libr15.so`'s GOT: it does the resize itself
 and, when that fails, leaves the table empty and safe, so that player's cosmetics just aren't
-drawn. It's in the runtime; for an APK whose `libvrapi.so` is someone else's,
+drawn. Echo still sets up the element it's handed (a render target with one of Echo's 512 layout
+slots, a render texture, resource loads) and frees those only through a player's table, so the
+guard hands out one spare element and releases what was set up in it, as Echo's `DestroyContext`
+does, before reusing it. A new spare each time leaked a slot per skipped player, and on a Steam
+Frame in a busy lobby Echo stopped after about 6 minutes ("Exceeded the max number of registered
+render target layouts (512)"). The first failure's log line names the allocator that refused and
+how full it is. It's in the runtime; for an APK whose `libvrapi.so` is someone else's,
 `tools/add_custguard.py` adds it as `libcustgd.so` (output unsigned).
 
 `runtime/vrapi_handflip_shim.c` is a separate `libvrapi.so` shim for a runtime build without
@@ -262,6 +268,10 @@ instructions in Echo's `CGS::Initialize` for the Frame's Mesa driver
   `vkQueueSubmit` crashed in `libvulkan.so`. The Frame build gives the uploader the render
   queue when its own reservation fails; with two queues (Quest) it still gets its own.
 
+And one constant: Echo's System heap is a fixed 400 MiB (`kSystemMemoryAndroid`), which was full
+about 20 seconds into a busy lobby on the Frame, so other players' cosmetics couldn't be
+allocated and weren't drawn. The Frame build makes it 800 MiB.
+
 It also replaces `libovrplatformloader.so`, Meta's Platform SDK loader. Meta's needs Horizon
 OS's `com.oculus.platformsdkruntime`; on the Frame it doesn't find it, tries to show
 `com.oculus.systemactivities`' error screen, and throws, which aborted Echo as soon as it
@@ -299,6 +309,14 @@ private folder exists.
    If Echo has crashed, Save logs also copies its newest crash dump next to the log
    (`<log>-crash.dmp`) and adds where it crashed: the signal, pc and lr as library + offset,
    and the return addresses on the crashing thread's stack.
+
+**Catching a crash while you play** (`tools/crash_watch.py`): keeps Echo's whole log, SteamOS's
+journal, and every 5 s Echo's memory, CPU and threads plus the headset's free memory and
+temperature, and when Echo dies saves what Save logs saves (crash dump included), into
+`Documents\EchoFrame\crash-watch\<date-time>\`. Over USB: `python tools/crash_watch.py`. Over
+Wi-Fi: `python tools/crash_watch.py --ssh steamos@<the Frame's IP>` (Developer Mode's SSH, with a
+key the Frame accepts; the Frame's Wi-Fi adb lands inside a Lepton container, which stops with
+Echo).
 
 ## Not done yet
 
