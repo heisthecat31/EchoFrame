@@ -166,7 +166,9 @@ time. Things worth knowing:
 
 - **Foveation maps.** Echo always renders with a fragment density map for each swapchain
   image, so the runtime makes real ones (full density) and enables `VK_EXT_fragment_density_map`.
-  Without them the GPU silently drops Echo's rendering.
+  Without them the GPU silently drops Echo's rendering. Each map texel covers the driver's
+  `minFragmentDensityTexelSize` (Quest 3: 16x16, Steam Frame: 32x32); a map made for 16x16 on
+  the Frame was read stretched, and only the top right of each view got full resolution.
 - **Image orientation.** VrApi's images are bottom-up. On Meta's runtime the runtime flips
   them by swapping each eye's up and down field-of-view angles; elsewhere (Steam Frame) it
   copies them upright, since an upside-down field of view left everything too high there.
