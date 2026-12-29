@@ -5,14 +5,11 @@ Works with any Android headset adb can see (Quest; Steam Frame's Android contain
 it exposes adb). Save logs keeps everything Echo's process logged (its own log included),
 the crash log, and the OpenXR runtime's lines.
 
-Game data comes from the same mirrors the Echo VR installer app uses
-(github.com/heisthecat31/EchoVR-Installer): _data.zip goes to Echo's own media folder,
-/sdcard/Android/media/com.readyatdawn.r15/files/, which is where Echo reads it on any
-Android (Quest, or Steam Frame's Lepton container). For nevr-runtime's Echo, nevr's own game
-data instead (install_nevr_game_data), and the installer's asset patches, made for older data,
-are removed. config.json (the community-server login) is never touched.
+Echo VR and its game data come from where the Echo VR installer app gets them, checked the same way
+(evr.py). _data.zip goes to Echo's own media folder, /sdcard/Android/media/com.readyatdawn.r15/files/,
+which is where Echo reads it (on a Steam Frame: Echo's private folder, see Storage). config.json
+beside it (the community-server login) is never touched.
 """
-import hashlib
 import io
 import json
 import os
@@ -25,6 +22,8 @@ import sys
 import urllib.request
 import zipfile
 
+import evr
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Where a downloaded adb lives: next to the scripts, or for the packaged .exe (which
 # unpacks to a temporary folder) in %LOCALAPPDATA%\EchoQuestXR.
@@ -34,17 +33,11 @@ ACTIVITY = "com.oculus.gles3jni.MainActivity"
 # Google's official Android platform-tools (adb)
 PLATFORM_TOOLS_URL = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
 MEDIA = f"/sdcard/Android/media/{PACKAGE}"
-UA = {"User-Agent": "EchoVR-Installer"}   # the game-data mirrors refuse Python's default agent
-GAME_DATA_URLS = ["https://mia.cdn.echo.taxi/_data.zip", "https://files.echovr.de/_data.zip"]
-PATCH_MANIFEST_URL = "https://files.echovr.de/updates/quest/update.manifest"
-# Echo VR's Quest APK (nevr-runtime's community build, which the patcher starts from): the
-# newest release's "quest-apk" artifact in its manifest, at NEVR_BASE + its path
-NEVR_BASE = "https://evr.echo.taxi/nevr-runtime/"
 SAFE_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$")
 # Android tools by full path too: a headset shell whose PATH lacks /system/bin (seen on
 # Steam Frame) answers "logcat: not found" otherwise
 SYS = "/system/bin/"
-LOG_TAGS =["EchoQuestXR:V", "OpenXR:I", "OpenXR-Loader:V", "openxr_loader:V", "AndroidRuntime:E",
+LOG_TAGS = ["EchoQuestXR:V", "EVR:V", "OpenXR:I", "OpenXR-Loader:V", "openxr_loader:V", "AndroidRuntime:E",
             "DEBUG:V", "libc:F",
             # Pico's OpenXR runtime and compositor (PICO OS)
             "APxrRuntime:W", "PxrCompositor:W", "*:S"]
@@ -69,7 +62,7 @@ def find_adb():
 def download_adb(log=print):
     """Fetches Google's platform-tools into <DATA>/platform-tools/. Returns the adb path."""
     log("Downloading Android platform-tools from Google...")
-    with urllib.request.urlopen(urllib.request.Request(PLATFORM_TOOLS_URL, headers=UA), timeout=60) as r:
+    with urllib.request.urlopen(urllib.request.Request(PLATFORM_TOOLS_URL, headers=evr.UA), timeout=60) as r:
         data = r.read()
     os.makedirs(DATA, exist_ok=True)
     zipfile.ZipFile(io.BytesIO(data)).extractall(DATA)   # creates platform-tools/
@@ -462,99 +455,10 @@ def clear_logs(adb, serial):
 
 
 # ---------------------------------------------------------------------- game data
-def fetch(url, path, progress=None):
-    """Downloads `url` to `path`, resuming a cut-off <path>.partial. progress(done, total)."""
-    tmp = path + ".partial"
-    have = os.path.getsize(tmp) if os.path.isfile(tmp) else 0
-    headers = dict(UA, **({"Range": f"bytes={have}-"} if have else {}))
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
-        if r.status != 206:   # no resume from this server: start over
-            have = 0
-        total = have + int(r.headers.get("Content-Length") or 0)
-        done = have
-        with open(tmp, "ab" if have else "wb") as f:
-            while True:
-                b = r.read(1 << 20)
-                if not b:
-                    break
-                f.write(b)
-                done += len(b)
-                if progress:
-                    progress(done, total)
-    if total and done != total:
-        raise IOError(f"download cut short ({done} of {total} bytes); try again to resume")
-    os.replace(tmp, path)
-
-
-def _version_key(v):
-    return tuple(int(p) if p.isdigit() else -1 for p in re.split(r"[.+-]", v))
-
-
-def _sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    return h.hexdigest()
-
-
-def _latest_artifact(kind):
-    """(version, artifact) of the given kind from the newest nevr-runtime release that has a quest-apk."""
-    with urllib.request.urlopen(urllib.request.Request(NEVR_BASE + "manifest.json", headers=UA), timeout=30) as r:
-        manifest = json.loads(r.read().decode("utf-8"))
-    releases = manifest.get("releases") or {}
-    for version in sorted(releases, key=_version_key, reverse=True):
-        arts = releases[version].get("artifacts", [])
-        if not any(a.get("kind") == "quest-apk" for a in arts):
-            continue
-        for a in arts:
-            if a.get("kind") == kind:
-                if not SAFE_PATH.match(a["path"]) or ".." in a["path"] or "/" in a["name"] or not SAFE_PATH.match(a["name"]):
-                    raise IOError(f"unexpected path in the release list: {a['path']}")
-                return version, a
-        raise IOError(f"nevr-runtime {version} has no {kind}")
-    raise IOError("the release list has no Quest APK")
-
-
-def latest_quest_apk():
-    """(version, artifact) for the newest release in nevr-runtime's manifest that has a quest-apk;
-    the artifact has its name, path, size and sha256."""
-    return _latest_artifact("quest-apk")
-
-
-def download_quest_apk(log=print, progress=None):
-    """Downloads the newest Echo VR Quest APK into <DATA>/cache, checking its size and sha256 (a copy
-    already there is reused while it's the newest). Returns (path, version). progress(fraction, text)."""
-    say = progress or (lambda f, t: None)
-    say(0, "Finding the newest Echo VR...")
-    version, a = latest_quest_apk()
-    cache = os.path.join(DATA, "cache")
-    os.makedirs(cache, exist_ok=True)
-    path = os.path.join(cache, a["name"])
-    want = a["sha256"].lower()
-    if os.path.isfile(path) and os.path.getsize(path) == a["size"]:
-        say(0.97, "Checking the APK you downloaded earlier...")
-        if _sha256(path) == want:
-            log(f"Echo VR {version}: {a['name']} (downloaded earlier)")
-            return path, version
-    if shutil.disk_usage(cache).free < a["size"] + 50_000_000:
-        raise IOError(f"not enough free space in {cache}: Echo VR's APK is {a['size'] / 1e6:.0f} MB")
-    url = NEVR_BASE + a["path"]
-    log(f"Downloading Echo VR {version} from {url}")
-    fetch(url, path, lambda d, t: say(0.95 * d / t if t else 0,
-                                      f"Downloading Echo VR {version}: {d / 1e6:.0f} of {t / 1e6:.0f} MB"))
-    say(0.97, "Checking the download...")
-    if os.path.getsize(path) != a["size"] or _sha256(path) != want:
-        os.remove(path)
-        raise IOError("the downloaded APK didn't match its checksum; try again")
-    log(f"  sha256 {want} (matches the release list)")
-    for old in os.listdir(cache):   # earlier versions aren't needed any more
-        if old != a["name"] and old.startswith("nevr-runtime-") and old.endswith("-quest.apk"):
-            try:
-                os.remove(os.path.join(cache, old))
-            except OSError:
-                pass
-    return path, version
+def download_quest_apk(log=print, progress=None, beta=False):
+    """The original Echo VR with the current EVR-Runtime release in it (evr.py), in <DATA>/cache.
+    Returns (path, version). progress(fraction, text)."""
+    return evr.download_quest_apk(os.path.join(DATA, "cache"), log, progress, beta)
 
 
 def shell(adb, serial, cmd, timeout=60):
@@ -786,171 +690,97 @@ def game_data_on_headset(adb, serial):
     return Storage(adb, serial).has_game_data()
 
 
-def install_nevr_game_data(store, cache, log=print, say=None):
-    """nevr-runtime's game data (its release's game-data zip: stock plus its pinned packs). Its APK's
-    level scripts are built for that data: with the installer's older _data.zip, the social lobby's
-    scripts look for a game space that isn't there and Echo crashes as it loads (seen on a Steam
-    Frame: CSendEventNode::Enter, null game space). Each file the release lists is checked on the
-    headset (size, then sha256); the zip is downloaded only when one is missing or different, and
-    only those files are copied."""
-    say = say or (lambda f, t: None)
-    say(0.01, "Finding nevr-runtime's game data...")
-    version, art = _latest_artifact("game-data")
-    contents = art.get("contents") or []
-    for c in contents:
-        if not SAFE_PATH.match(c["path"]) or ".." in c["path"] or not c["path"].startswith("_data/"):
-            raise IOError(f"unexpected file in nevr-runtime's game data: {c['path']}")
-    if not contents:
-        raise IOError("nevr-runtime's release list doesn't say what its game data holds")
-    there = store.sizes("files/_data")
-    need = []
-    for n, c in enumerate(contents, 1):
-        rel = f"files/{c['path']}"
-        say(0.02, f"Checking the game data on the headset (file {n} of {len(contents)})...")
-        if there.get(rel) != c["size"] or store.sha256(rel) != c["sha256"].lower():
-            need.append(c)
-    if not need:
-        log(f"Game data: nevr-runtime {version}'s is on the headset ({len(contents)} files checked)")
-        return
-    log(f"Game data: {len(need)} of {len(contents)} files missing or different from nevr-runtime {version}'s: "
-        + ", ".join(os.path.basename(c["path"]) for c in need))
-    store.check_writable()
-    zpath = os.path.join(cache, art["name"])
-    if not (os.path.isfile(zpath) and os.path.getsize(zpath) == art["size"]):
-        free = shutil.disk_usage(cache).free - (os.path.getsize(zpath + ".partial") if os.path.isfile(zpath + ".partial") else 0)
-        if free < art["size"] + max(c["size"] for c in need) + 200_000_000:
-            raise IOError(f"not enough free space in {cache}: nevr-runtime's game data is "
-                          f"{art['size'] / 1e9:.1f} GB, plus room to unpack it")
-        url = NEVR_BASE + art["path"]
-        log(f"Downloading game data from {url}")
-        fetch(url, zpath, lambda d, t: say(0.05 + 0.45 * d / t if t else 0.05,
-                                           f"Downloading game data: {d / 1e6:.0f} of {t / 1e6:.0f} MB"))
-    tmpdir = os.path.join(cache, "push")
-    bad = None
-    with zipfile.ZipFile(zpath) as z:
-        names = set(z.namelist())
-        total = sum(c["size"] for c in need) or 1
-        done = 0
-        for n, c in enumerate(need, 1):
-            if c["path"] not in names:
-                bad = f"nevr-runtime's game data zip has no {c['path']}"
-                break
-            label = f"Copying game data to the headset (file {n} of {len(need)})"
-            say(0.5 + 0.45 * done / total, label + ": unpacking...")
-            local = z.extract(c["path"], tmpdir)
-            try:
-                if _sha256(local) != c["sha256"].lower():
-                    bad = f"{c['path']} in the downloaded game data didn't match its checksum; try again"
-                    break
-                store.put(local, f"files/{c['path']}", lambda b, d=done: say(
-                    0.5 + 0.45 * (d + b) / total, f"{label}: {(d + b) / 1e6:.0f} of {total / 1e6:.0f} MB"))
-            finally:
-                os.remove(local)
-            done += c["size"]
-            log(f"  copied {c['path']}")
-    shutil.rmtree(tmpdir, ignore_errors=True)
-    if bad:
-        os.remove(zpath)   # a bad download isn't kept for next time
-        raise IOError(bad)
-    os.remove(zpath)   # on the headset now: give the PC its space back
+DATA_MARKER = "files/.evr-installer-data"   # the installer app's own note of what it unpacked: "complete <sha256>"
 
 
-def install_game_data(adb, serial, log=print, progress=None, nevr=False):
-    """Downloads Echo's game data once (kept in <DATA>/cache until it's on a headset) and copies
-    over what the headset doesn't have yet. progress(fraction, text). nevr: Echo is nevr-runtime's
-    build, so its own game data (install_nevr_game_data), and the installer's asset patches are
-    removed (remove_installer_asset_patches)."""
+def _put_text(store, rel, text):
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, newline="\n") as f:
+        f.write(text)
+        local = f.name
+    try:
+        store.put(local, rel)
+    finally:
+        os.remove(local)
+
+
+def install_game_data(adb, serial, log=print, progress=None):
+    """Echo's game data as the Echo VR installer app has it: _data.zip from the CDN, checked against the
+    CDN's list. A headset whose marker file names that zip has it already (the app writes the same
+    marker). Otherwise the zip is downloaded and every file that is missing or different on the
+    headset (size, then sha256) is copied. progress(fraction, text)."""
     say = progress or (lambda f, t: None)
     cache = os.path.join(DATA, "cache")
-    os.makedirs(cache, exist_ok=True)
-    zpath = os.path.join(cache, "_data.zip")
     store = Storage(adb, serial)
     if store.frame:
         log(f"Steam Frame: Echo's storage is {store.base}")
-    if nevr:
-        install_nevr_game_data(store, cache, log, say)
-        remove_installer_asset_patches(store, log, say)
-        store.done()
-        say(1.0, "Game data installed (nevr-runtime's).")
-        return
-    if store.has_game_data():
-        # Never copy over an existing install: Echo updates its data itself (a headset can
-        # hold newer manifests and extra packages than the zip), so the zip could downgrade it
+    say(0, "Checking the game data...")
+    sha = evr.cdn_sha256(evr.DATA_ZIP)
+    code, marker = store.sh(f"cat '{store.base}/{DATA_MARKER}' 2>/dev/null")
+    if marker.strip() == f"complete {sha}" and store.has_game_data():
         say(1.0, "Game data is already on the headset.")
         return
     store.check_writable()   # before 900 MB of downloading
+    zpath = evr.download_game_data(cache, sha, log, lambda f, t: say(0.5 * f, t))
 
-    if not (os.path.isfile(zpath) and zipfile.is_zipfile(zpath)):
-        if shutil.disk_usage(cache).free < 2_200_000_000:
-            raise IOError(f"not enough free space in {cache}: the game data needs about 2 GB while copying")
-        last = None
-        for url in GAME_DATA_URLS:
-            try:
-                log(f"Downloading game data from {url}")
-                fetch(url, zpath, lambda d, t: say(0.5 * d / t if t else 0,
-                                                   f"Downloading game data: {d / 1e6:.0f} of {t / 1e6:.0f} MB"))
-                last = None
-                break
-            except Exception as e:
-                last = e
-                log(f"  failed: {e}")
-        if last:
-            raise IOError(f"couldn't download the game data: {last}")
-
-    with zipfile.ZipFile(zpath) as z:
-        files = [i for i in z.infolist() if not i.is_dir()]
-        for i in files:
-            if not SAFE_PATH.match(i.filename) or ".." in i.filename:
-                raise IOError(f"unexpected file in the game data: {i.filename}")
-        there = store.sizes("files/_data")
-        total = sum(i.file_size for i in files) or 1
-        done = 0
-        tmpdir = os.path.join(cache, "push")
-        for n, i in enumerate(files, 1):
-            rel = f"files/{i.filename}"
-            label = f"Copying game data to the headset (file {n} of {len(files)})"
-            if there.get(rel) != i.file_size:   # already there with the right size: skip
-                say(0.5 + 0.45 * done / total, label + ": unpacking...")
+    tmpdir = os.path.join(cache, "push")
+    try:
+        with zipfile.ZipFile(zpath) as z:
+            files = [i for i in z.infolist() if not i.is_dir()]
+            for i in files:
+                if not SAFE_PATH.match(i.filename) or ".." in i.filename or not i.filename.startswith("_data/"):
+                    raise IOError(f"unexpected file in the game data: {i.filename}")
+            _put_text(store, DATA_MARKER, "unpacking")   # cut off halfway, it's never taken for a finished install
+            there = store.sizes("files/_data")
+            total = sum(i.file_size for i in files) or 1
+            done = copied = 0
+            for n, i in enumerate(files, 1):
+                rel = f"files/{i.filename}"
+                label = f"Copying game data to the headset (file {n} of {len(files)})"
+                say(0.5 + 0.48 * done / total, label + ": unpacking...")
                 local = z.extract(i, tmpdir)
                 try:
-                    store.put(local, rel, lambda b, d=done: say(0.5 + 0.45 * (d + b) / total,
-                                                                f"{label}: {(d + b) / 1e6:.0f} of {total / 1e6:.0f} MB"))
+                    if there.get(rel) != i.file_size or store.sha256(rel) != evr.sha256_file(local):
+                        store.put(local, rel, lambda b, d=done: say(0.5 + 0.48 * (d + b) / total,
+                                                                    f"{label}: {(d + b) / 1e6:.0f} of {total / 1e6:.0f} MB"))
+                        copied += 1
                 finally:
                     os.remove(local)
-            done += i.file_size
-            say(0.5 + 0.45 * done / total, label)
+                done += i.file_size
+    finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
     if not store.has_game_data():
         raise IOError("the game data was copied, but the headset doesn't show all of it")
-
+    _put_text(store, DATA_MARKER, f"complete {sha}")
+    log(f"Game data: {copied} of {len(files)} files copied, the others were there already")
     store.done()
     os.remove(zpath)   # on the headset now: give the PC its 900 MB back
     say(1.0, "Game data installed.")
 
 
-def remove_installer_asset_patches(store, log=print, say=None):
-    """Removes the Echo VR installer's asset patches (files its update manifest lists) from Echo's
-    storage folder. nevr-runtime's game data is newer than the data they were made for, and
-    libassetpatch.so loaded them over it (seen on a Steam Frame: weapons' bullet effects missing).
-    Only a file whose sha256 is still the one the list gives is removed, so nothing else (nevr's
-    own, or a player's) is touched. A list that can't be read leaves everything as it is."""
-    say = say or (lambda f, t: None)
-    say(0.96, "Checking for the installer's asset patches...")
-    try:
-        with urllib.request.urlopen(urllib.request.Request(PATCH_MANIFEST_URL, headers=UA), timeout=30) as r:
-            text = r.read().decode("utf-8", "replace")
-    except Exception as e:
-        log(f"Asset patches: couldn't read the installer's list ({e}); none removed")
+def prepare_evr(adb, serial, pico=False, log=print):
+    """EVR-Runtime's switches for a Steam Frame or a Pico, in its folder (files/EVR); a Quest needs none.
+    config.json: Echo Combat and the Christmas lobby off. Echo Combat's pack brings a VrApi library of its
+        own, which EVR-Runtime uses instead of EchoFrame's (with the Christmas lobby even when Combat is
+        off): it knows no Pico controllers and lacks EchoFrame's newer Steam Frame fixes. What the player
+        has set there already is left alone.
+    evr-off-updates (Steam Frame): an EVR-Runtime the game downloads itself wouldn't have the Frame's changes
+        (patch.evr_changes). It's updated by making the APK again."""
+    store = Storage(adb, serial)
+    if not store.frame and not pico:
         return
-    removed = 0
-    for parts in (l.split() for l in text.splitlines() if not l.startswith("#")):
-        if len(parts) < 3 or parts[0].lower() != "add":
-            continue
-        path, want = parts[1], parts[2].lower()
-        if not SAFE_PATH.match(path) or ".." in path or not path.startswith("asset_patches/"):
-            continue
-        if store.sha256(path) == want:
-            store.remove(path)
-            removed += 1
-            log(f"  removed the installer's asset patch {path}")
-    log(f"Asset patches: {removed} of the installer's removed" if removed else "Asset patches: none of the installer's on the headset")
+    store.check_writable()
+    code, body = store.sh(f"cat '{store.base}/files/EVR/config.json' 2>/dev/null")
+    try:
+        config = json.loads(body) if body.strip() else {}
+    except ValueError:
+        config = None
+    if not isinstance(config, dict):
+        log("EVR-Runtime's config.json isn't readable: left as it is")
+    elif not {"combat", "maps"} <= config.keys():
+        _put_text(store, "files/EVR/config.json", json.dumps({"combat": False, "maps": False, **config}, indent=2))
+        log("EVR-Runtime: Echo Combat and the Christmas lobby are off on this headset")
+    if store.frame:
+        _put_text(store, "files/EVR/evr-off-updates", "")
+        log("EVR-Runtime: updates come with a new APK from EchoFrame on a Steam Frame")
+    store.done()

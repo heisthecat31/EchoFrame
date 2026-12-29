@@ -13,9 +13,9 @@ with its own `libvrapi.so` that implements the same functions on OpenXR. The gam
 (`libr15.so`) calls only 35 of VrApi's 114 functions, rendering is Vulkan, and nothing
 else in the APK changes.
 
-This repository ships **no game files, no APKs and no logs**. The patcher downloads Echo VR's
-Quest APK itself: the newest community build from [nevr-runtime](https://github.com/EchoTools/nevr-runtime)
-(see below).
+This repository ships **no game files, no APKs and no logs**. The patcher downloads Echo VR
+itself, the same way as the [Echo VR installer app](https://github.com/heisthecat31/EchoVR-Installer): the
+original Quest APK and the current [EVR-Runtime](https://github.com/echo-vrce/EVR-Runtime) release (see below).
 
 ## Status
 
@@ -38,20 +38,30 @@ A step-by-step window (your headset: Quest, Steam Frame or Pico; get Echo VR, ma
 install, button layout on the Frame, Rift Touch on a Quest, play).
 **Advanced** (bottom left) is a terminal on the headset (adb shell; SteamOS on a Frame).
 
-**Get Echo VR** downloads the Quest APK: the patcher reads
-`https://evr.echo.taxi/nevr-runtime/manifest.json`, takes the newest release's artifact with
-`kind` `quest-apk`, downloads `https://evr.echo.taxi/nevr-runtime/<path>` (resumable) and checks
-its size and sha256 against the manifest. It's kept in the cache folder
-(`%LOCALAPPDATA%\EchoQuestXR\cache` for the `.exe`) and reused until a newer release comes out.
+**Get Echo VR** (`patcher/evr.py`) downloads and checks what the Echo VR installer app does:
+- the list of the CDN's files (`manifest.json` of [cdn-manifest](https://github.com/echo-vrce/cdn-manifest)), with the
+  sha256 of each; a file without an entry isn't downloaded;
+- the original Quest APK, `quest/base/echostore.apk`, checked against that list;
+- the current EVR-Runtime release's `manifest.signed.json`. It has to carry the Ed25519 signature of EVR-Runtime's release
+  key; nothing in it is read before that. It gives the address and sha256 of the kit, `evr-runtime-quest.zip`.
+
+Downloads go on where they stopped, and only a file whose sha256 is right gets its real name. The kit's `patch.json` then
+says which libraries to add or replace and which bytes of the game's libraries to change, with a sha256 before and after;
+if anything doesn't match, no APK is made. Everything is kept in the cache folder (`%LOCALAPPDATA%\EchoQuestXR\cache` for
+the `.exe`). `patch.py --beta` takes EVR-Runtime's beta release.
 The OpenXR version goes to `Documents\EchoFrame\echovr_openxr[_frame|_pico].apk`, always the
 same name, so your signing key is reused. You can still patch your own APK instead
 ("Have your own Echo VR APK?").
 
-The nevr-runtime APK isn't OpenXR-patched: it has Meta's stock `libvrapi.so`. Its
-`libovrplatformloader.so` is the nevr runtime, which loads Meta's Platform SDK loader as
-`libovrplatformloader_orig.so`. The patcher leaves the nevr runtime in place. On Frame and
-Pico, the Platform SDK stand-in replaces `libovrplatformloader_orig.so` instead, and the Frame
-build moves the nevr runtime's game data paths (its `libr15.so` has none).
+In that APK `libvrapi.so` is EVR-Runtime's: it starts EVR-Runtime and passes the calls on to `libevr_vrapi.so`, which is
+where EchoFrame's runtime goes. EVR-Runtime's own Platform SDK stand-in stays.
+
+On a **Steam Frame** the build also moves EVR-Runtime's folder into Echo's private folder, and gives EVR-Runtime the md5 of
+the changed `libr15.so` (it installs itself only into builds it knows). The game's own UPDATES can't do that to a newer
+EVR-Runtime, so Install turns them off there (`files/EVR/evr-off-updates`): to update, press Get Echo VR and make the APK
+again. On a **Steam Frame and a Pico** Install also turns Echo Combat and the Christmas lobby off (`"combat"` and `"maps"`
+in `files/EVR/config.json`, unless they are set there already): Echo Combat's pack brings a VrApi library of its own, which
+would run instead of EchoFrame's. This EVR-Runtime set-up hasn't been tried on a Frame or a Pico yet.
 
 ```bash
 pip install -r patcher/requirements.txt
@@ -86,7 +96,7 @@ Neo 3 controllers (`XR_BD_controller_interaction`), keeps the refresh rate at 72
 stuttered), asks for sustained-high CPU and GPU levels (`XR_EXT_performance_settings`), and the
 stand-in's microphone gets no +6 dB (a Pico's microphone is louder).
 
-It makes three changes: `lib/arm64-v8a/libvrapi.so` becomes the EchoQuestXR runtime,
+It makes three changes: `lib/arm64-v8a/libevr_vrapi.so` (in an APK without EVR-Runtime: `libvrapi.so`) becomes the EchoQuestXR runtime,
 `lib/arm64-v8a/libopenxr_loader.so` (the Khronos OpenXR loader) is added, and the manifest
 gets a `LAUNCHER` entry plus the OpenXR permissions (Lepton on Steam Frame needs the first;
 both are harmless on Quest). The result is
@@ -98,22 +108,14 @@ uninstall an app whose key changed, which deletes its app data, and on Steam Fra
 The later steps do the rest, over USB (or, on a Frame, its Wi-Fi adb address):
 - **Install**: the patched APK (if Echo VR on the headset was signed with another key, it asks
   before uninstalling it; that removes Echo's app data on the headset), then, ticked by
-  default, **Echo's game data**. For nevr-runtime's Echo (what Get Echo VR downloads) that is
-  nevr's own game data: its release's `game-data` zip (1.6 GB: stock plus its pinned pack
-  `48037dc70b0ecab2`). nevr's APK carries level scripts built for that data, and with the older
-  data Echo crashed loading the social lobby (a script sends an event to a game space that isn't
-  there). Each file the release lists is checked on the headset (size, then sha256), and the zip is
-  downloaded only when one is missing or different; only those files are copied. The EchoVR
-  installer's asset patches, made for older data, are removed (only files whose sha256 is still
-  the one the installer's list gives): `libassetpatch.so` loaded them over nevr's data, and
-  weapons lost their bullet effects. Otherwise: `_data.zip` from the same mirrors as the
-  [Echo VR installer app](https://github.com/heisthecat31/EchoVR-Installer) (about 900 MB,
-  downloaded once, resumable), copied to `/sdcard/Android/media/com.readyatdawn.r15/files/`
-  where Echo reads it. A headset that
-  already has game data is left as it is (Echo updates it itself; the zip could be older),
-  and `config.json` (the community-server login) is never touched.
+  default, **Echo's game data**: `quest/base/_data.zip` from the CDN (about 940 MB, resumable), checked against the CDN's
+  list. The files that are missing or different on the headset (size, then sha256) are copied to
+  `/sdcard/Android/media/com.readyatdawn.r15/files/`, where Echo reads them. `files/.evr-installer-data` says which data is
+  there, the same as the installer app writes it, so a headset that is up to date downloads nothing. `config.json` (the
+  community-server login) is never touched. EVR-Runtime downloads cosmetics, posters and other content itself. Your own
+  nevr-runtime APK needs nevr-runtime's data, so none is copied for it.
 - **Steam Frame and Pico builds** add a **Foveated Rendering** row (On/Off) to Echo's GRAPHICS
-  settings page, next to nevr's Texture Resolution. Echo's Quest build never does dynamic
+  settings page. Echo's Quest build never does dynamic
   resolution (`ApplyRuntimeGfxSettings` always calls `SetEnableAutoResolution(0)`; its resolution
   scales are 1.0): what lowers the resolution towards the edges is EchoFrame's fixed foveation.
   The row uses the adaptive-resolution setting, which Echo saves but doesn't use on Android; the
@@ -131,7 +133,7 @@ adb (Google's platform-tools) installs itself when the window opens, into
 adb install echovr_openxr.apk
 ```
 
-The patcher needs the runtime libraries (`libvrapi.so`, `libopenxr_loader.so` and the Platform
+The patcher needs the runtime libraries (`libvrapi.so`, `libevr_vrapi.so`, `libopenxr_loader.so` and the Platform
 SDK stand-in `libovrplatformloader.so`): in `patcher/runtime/` (a release puts them there), or
 built from source into `build/` (below).
 
@@ -156,7 +158,7 @@ Needs the Android NDK (default `J:\AndroidSDK`, or set `ANDROID_HOME`), CMake, N
 OpenXR SDK source (`OPENXR_SDK`, default: EchoXR's `xr/OpenXR-SDK` checkout).
 
 ```bash
-python runtime/build.py --lib-only                              # build/libvrapi.so, libopenxr_loader.so, libovrplatformloader.so, libcustgd.so
+python runtime/build.py --lib-only                              # build/libvrapi.so, libevr_vrapi.so, libopenxr_loader.so, libovrplatformloader.so, libcustgd.so
 python runtime/build.py --apk <echo.apk> --ks <keystore>        # also a test APK signed with your key
 ```
 

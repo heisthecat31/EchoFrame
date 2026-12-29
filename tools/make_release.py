@@ -29,9 +29,10 @@ Rift CV1 Touch controllers over Wi-Fi (the Rift Touch step; cv1bridge.exe is ins
 
 1. Run EchoFrame-v{version}.exe (Windows may warn about an unknown
    publisher: More info -> Run anyway).
-2. Get Echo VR: the window downloads the newest Echo VR Quest APK from nevr-runtime
-   (evr.echo.taxi), checked against its published sha256. Nothing is uploaded. (You
-   can still choose your own APK instead.)
+2. Get Echo VR: the window downloads the original Echo VR Quest APK and the current
+   EVR-Runtime release, as the Echo VR installer app does. Every file's sha256 is
+   checked, and the release has to carry EVR-Runtime's signature. Nothing is uploaded.
+   (You can still choose your own APK instead.)
 3. Patch and sign. The APK is saved to Documents\EchoFrame and signed with your own
    random key, saved next to it as .signing-key.pem (keep it private). Making it again
    reuses that key, so updates keep Echo's data (a new key means Echo gets reinstalled,
@@ -58,10 +59,12 @@ Rift CV1 Touch controllers over Wi-Fi (the Rift Touch step; cv1bridge.exe is ins
      the Quest once: press X, Y, A and B together, then move both hands for 5 seconds.
 
 Game data: with "Install also copies Echo's game data" ticked (the default), Install
-also puts nevr-runtime's game data on the headset (1.6 GB download, only when a file
-is missing or different; each file is sha256-checked) and removes the EchoVR
-installer's asset patches, which were made for older data. Your config.json (login)
-is never touched.
+also puts Echo's game data on the headset (about 940 MB download, only when it isn't
+there yet; sha256-checked). Your config.json (login) is never touched.
+
+EVR-Runtime updates: on a Quest and a Pico the game offers them itself. On a Steam Frame,
+press Get Echo VR and make the APK again. Echo Combat and the Christmas lobby are off on
+a Steam Frame and a Pico: their files replace EchoFrame's OpenXR library.
 
 Graphics (Steam Frame, Pico): Echo's GRAPHICS settings page has a Foveated Rendering
 row: On (sharp centre, lower resolution towards the edges, faster) or Off (full
@@ -72,13 +75,12 @@ Logs: "Save logs" in the window (everything Echo logged, the crash log and the
 OpenXR runtime's lines; on Steam Frame, Echo must be running). adb (Google's
 platform-tools) installs itself when the window opens.
 
-The patch changes three things in the APK: lib/arm64-v8a/libvrapi.so (VrApi on
-OpenXR), lib/arm64-v8a/libopenxr_loader.so (Khronos OpenXR loader) and the manifest
-(launcher entry for Steam Frame, OpenXR permissions). The Steam Frame build also
-changes libr15.so (Vulkan fixes) and moves Echo's game data folder; the Steam Frame
-and Pico builds put a stand-in for Meta's Platform SDK, which they don't have, in place
-of Meta's loader (libovrplatformloader_orig.so under nevr-runtime's
-libovrplatformloader.so, which stays). The Pico build also adds Pico's VR launch
+The patch changes three things in the APK: lib/arm64-v8a/libevr_vrapi.so (VrApi on
+OpenXR; libvrapi.so in an APK without EVR-Runtime), lib/arm64-v8a/libopenxr_loader.so
+(Khronos OpenXR loader) and the manifest (launcher entry for Steam Frame, OpenXR
+permissions). The Steam Frame build also changes libr15.so (Vulkan fixes) and moves the
+folders of Echo's game data and of EVR-Runtime. EVR-Runtime's stand-in for Meta's
+Platform SDK is in every build. The Pico build also adds Pico's VR launch
 entries to the manifest. Everything else is copied as is. EchoFrame doesn't change how throwing
 works: controller speeds go to Echo as the headset reports them.
 """
@@ -125,7 +127,7 @@ def build_cv1bridge():
 def main():
     if "--no-build" not in sys.argv:
         run([sys.executable, os.path.join(ROOT, "runtime", "build.py"), "--lib-only"])
-    libs = [os.path.join(BUILD, f) for f in ("libvrapi.so", "libopenxr_loader.so", "libovrplatformloader.so")]
+    libs = [os.path.join(BUILD, f) for f in ("libvrapi.so", "libevr_vrapi.so", "libopenxr_loader.so", "libovrplatformloader.so")]
     missing = [p for p in libs if not os.path.isfile(p)]
     if missing:
         sys.exit("missing runtime libraries (run without --no-build):\n  " + "\n  ".join(missing))
@@ -149,7 +151,7 @@ def main():
          *[a for lib in libs for a in ("--add-data", f"{lib}{sep}runtime")],
          "--add-data", f"{ico}{sep}.", *[a for px in (44, 55, 66, 88) for a in ("--add-data", f"{png[:-4]}-{px}.png{sep}.")],
          "--add-data", f"{png}{sep}.", "--add-data", f"{os.path.join(ROOT, 'patcher', 'art')}{sep}art", "--add-data", f"{version_file}{sep}.",
-         "--hidden-import", "patch", "--hidden-import", "device", "--hidden-import", "axml", "--hidden-import", "buttons", "--hidden-import", "minidump", "--hidden-import", "frame_setup",
+         "--hidden-import", "patch", "--hidden-import", "device", "--hidden-import", "evr", "--hidden-import", "axml", "--hidden-import", "buttons", "--hidden-import", "minidump", "--hidden-import", "frame_setup",
          *(("--add-data", f"{bridge}{sep}.") if bridge else ()),
          os.path.join(patcher, "gui.pyw")])
     exe = os.path.join(REL, name + ".exe")

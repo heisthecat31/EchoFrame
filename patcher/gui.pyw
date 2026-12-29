@@ -3,8 +3,8 @@ on OpenXR, on a Meta Quest, a Steam Frame or a Pico.
 
     pythonw gui.pyw      (double-click on Windows)
 
-The steps (left) are pages: which headset, get Echo VR (the newest nevr-runtime Quest APK,
-device.download_quest_apk), make the OpenXR version (patch.py; signed
+The steps (left) are pages: which headset, get Echo VR (the original Quest APK plus
+the current EVR-Runtime, device.download_quest_apk), make the OpenXR version (patch.py; signed
 with your own random key, reused for your updates), connect the headset, install Echo and its
 game data, the Steam Frame's controls and sound (buttons.py) or, on a Quest, Rift CV1 Touch
 controllers over Wi-Fi (cv1bridge), then play and save logs (device.py). Drawn on one Canvas in EchoXR's installer style (palette and gradient from
@@ -141,7 +141,7 @@ class App(tk.Tk):
         self.details = False
         # step 2-3: the APK and the patch
         self.apk = self.out = None
-        self.apk_version = None       # the nevr-runtime release it came from (None: the user's own APK)
+        self.apk_version = None       # the EVR-Runtime release in it (None: the user's own APK)
         self.fetching = False         # downloading it
         self.fetch_progress, self.fetch_msg = 0.0, ""
         self.verdict, self.verdict_ok = "", True
@@ -391,9 +391,9 @@ class App(tk.Tk):
                                "press Save logs on the last step and send the file.", "small", WARN, width=CW)
 
     def page_apk(self):
-        self.text(CX, 108, "EchoFrame downloads Echo VR's Quest APK: the newest community build from nevr-runtime "
-                           "(evr.echo.taxi), checked against its published checksum. The next step makes the OpenXR "
-                           "version from it.", "body", MUTED, width=CW)
+        self.text(CX, 108, "EchoFrame downloads the original Echo VR and the current EVR-Runtime release, the same as the "
+                           "Echo VR installer app. Every file is checked, and the release has to carry EVR-Runtime's "
+                           "signature. The next step makes the OpenXR version from it.", "body", MUTED, width=CW)
         tag = () if self.fetching else ("pick",)
         hot = self.hot == "pick"
         self.rrect(CX, 186, CW, 150, 18, CARD_HI if hot else CARD,
@@ -404,10 +404,10 @@ class App(tk.Tk):
             self.text(CX + 28, 270, self.fetch_msg, "small", TEXT, width=CW - 56)
         elif not self.apk:
             self.text(CX + CW / 2, 240, "Click to download Echo VR", "big", TEXT, anchor="center", tags=tag)
-            self.text(CX + CW / 2, 276, self.fetch_msg or "about 190 MB, kept for next time", "small",
+            self.text(CX + CW / 2, 276, self.fetch_msg or "about 105 MB, kept for next time", "small",
                       BAD if self.fetch_msg else FAINT, anchor="center", width=CW - 56, tags=tag)
         else:
-            self.text(CX + 28, 210, f"ECHO VR {self.apk_version}" if self.apk_version else "YOUR APK", "label", FAINT,
+            self.text(CX + 28, 210, f"ECHO VR WITH EVR-RUNTIME {self.apk_version}" if self.apk_version else "YOUR APK", "label", FAINT,
                       tags=tag)
             self.text(CX + 28, 232, os.path.basename(self.apk), "h", TEXT, width=CW - 140, tags=tag)
             tint = GOOD if self.verdict_ok else (WARN if self.verdict_ok is False else BAD)
@@ -823,6 +823,8 @@ class App(tk.Tk):
                 return
         if with_data:
             self.job_data(serial, apk)
+        if apk and patch.is_evr(apk):
+            device.prepare_evr(self.adb, serial, patch.built_info(apk) == "pico", log=lambda m: self.msgs.put(("log", m)))
         if device.frame_info(self.adb, serial):   # Steam Frame: its controls, sound and SteamVR settings too
             try:
                 for line in device.write_buttons(self.adb, serial, buttons.to_text(self.btn_map)).splitlines():
@@ -837,13 +839,11 @@ class App(tk.Tk):
         def progress(f, text):
             self.msgs.put(("devprogress", f))
             self.msgs.put(("devmsg", (text, MUTED)))
-        # nevr-runtime's Echo needs nevr's game data; Echo already on the headset (no APK here):
-        # the one this window made, which is nevr's unless you chose your own APK
-        apk = apk or self.installable() or (self.apk if self.apk_version else None)
-        nevr = patch.is_nevr(apk) if apk else bool(self.apk_version or not self.apk)
+        if apk and patch.is_nevr(apk):   # its level scripts crash Echo with any other data
+            self.msgs.put(("log", "Game data not copied: this is your own nevr-runtime APK, which needs nevr-runtime's data"))
+            return
         try:
-            device.install_game_data(self.adb, serial, log=lambda m: self.msgs.put(("log", m)), progress=progress,
-                                     nevr=nevr)
+            device.install_game_data(self.adb, serial, log=lambda m: self.msgs.put(("log", m)), progress=progress)
         finally:
             self.msgs.put(("devprogress", None))
 
@@ -1035,7 +1035,7 @@ class App(tk.Tk):
                 self.dev_job(self.job_logs, serial, path)
 
     def fetch_apk(self):
-        """Downloads the newest Echo VR Quest APK (device.download_quest_apk) in the background."""
+        """Downloads Echo VR with the current EVR-Runtime (device.download_quest_apk) in the background."""
         self.fetching, self.fetch_progress, self.fetch_msg, self.lines = True, 0.0, "Finding the newest Echo VR...", []
         def run():
             def say(f, text):
@@ -1054,7 +1054,7 @@ class App(tk.Tk):
             self.use_apk(path, None)
 
     def use_apk(self, path, version):
-        """path is the APK to patch: version is its nevr-runtime release (saved under OUT_DIR with a fixed
+        """path is the APK to patch: version is the EVR-Runtime in it (saved under OUT_DIR with a fixed
         name, so your key is reused), or None for your own APK (saved next to it)."""
         self.apk, self.apk_version = path, version
         self.skip_apk = False

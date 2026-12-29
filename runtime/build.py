@@ -6,7 +6,8 @@
 1. The Khronos OpenXR loader for Android (libopenxr_loader.so), built once from the
    OpenXR SDK source with CMake (OPENXR_SDK, default: EchoXR's xr/OpenXR-SDK checkout).
 2. unimplemented.c: a stub for each VrApi export the runtime doesn't implement.
-3. NDK clang -> build/libvrapi.so (exports exactly VrApi's 114 functions).
+3. NDK clang -> build/libvrapi.so (exports exactly VrApi's 114 functions), and the same as
+   build/libevr_vrapi.so for an Echo VR with EVR-Runtime in it.
 4. ovrplatform_standin.c (+ a generated stub for each other export) -> build/libovrplatformloader.so,
    the Steam Frame build's stand-in for Meta's Platform SDK loader (exports exactly its 1154
    C functions, ovrplatform_exports.txt).
@@ -75,14 +76,20 @@ def build_lib(loader):
               "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-fvisibility=hidden", f"-I{inc}"]
     stubs_o = os.path.join(BUILD, "unimplemented.o")   # C, so the exports keep their plain names
     apkpack.run([os.path.join(bin_, "clang.exe"), *common, "-c", stubs, "-o", stubs_o])
-    apkpack.run([os.path.join(bin_, "clang++.exe"), *common, "-std=c++17", "-shared", "-static-libstdc++",
-                 os.path.join(HERE, "vrapi_openxr.cpp"), stubs_o,
-                 "-Wl,-soname,libvrapi.so", "-Wl,--no-undefined", "-Wl,-z,max-page-size=16384",
-                 "-Wl,--exclude-libs,ALL",   # keep the static C++ runtime private (Echo has its own)
-                 loader, "-lvulkan", "-llog", "-o", lib])
-    apkpack.run([os.path.join(bin_, "llvm-strip.exe"), "--strip-unneeded", lib])
-    n = apkpack.check_exports(lib, os.path.join(ROOT, "logger", "exports.txt"))
-    print(f"built {lib} ({os.path.getsize(lib) // 1024} KB, {n} exports match libvrapi.so)")
+    runtime_o = os.path.join(BUILD, "vrapi_openxr.o")
+    apkpack.run([os.path.join(bin_, "clang++.exe"), *common, "-std=c++17", "-c",
+                 os.path.join(HERE, "vrapi_openxr.cpp"), "-o", runtime_o])
+    # The same library twice: as Echo's libvrapi.so, and under the name EVR-Runtime's libvrapi.so passes
+    # its calls on to (patcher/patch.py evr_changes()).
+    for name in ("libvrapi.so", "libevr_vrapi.so"):
+        so = os.path.join(BUILD, name)
+        apkpack.run([os.path.join(bin_, "clang++.exe"), *common, "-shared", "-static-libstdc++", runtime_o, stubs_o,
+                     f"-Wl,-soname,{name}", "-Wl,--no-undefined", "-Wl,-z,max-page-size=16384",
+                     "-Wl,--exclude-libs,ALL",   # keep the static C++ runtime private (Echo has its own)
+                     loader, "-lvulkan", "-llog", "-o", so])
+        apkpack.run([os.path.join(bin_, "llvm-strip.exe"), "--strip-unneeded", so])
+        n = apkpack.check_exports(so, os.path.join(ROOT, "logger", "exports.txt"))
+        print(f"built {so} ({os.path.getsize(so) // 1024} KB, {n} exports match libvrapi.so)")
     return lib
 
 

@@ -19,8 +19,10 @@ The changes (changes() below; runtime/build.py makes the same ones):
                                     Meta's loader under it (libovrplatformloader_orig.so)
 Everything else in the APK is copied unchanged.
 
-With no APK given, the newest Echo VR Quest APK is downloaded from nevr-runtime's releases
-(device.download_quest_apk: evr.echo.taxi/nevr-runtime/manifest.json, sha256-checked).
+With no APK given, Echo VR is downloaded and checked as the Echo VR installer app does it (evr.py):
+the original APK plus the current signed EVR-Runtime release. In that APK libvrapi.so is
+EVR-Runtime's: it starts EVR-Runtime and passes the calls on to libevr_vrapi.so, so EchoQuestXR's
+runtime goes there, and EVR-Runtime's own Platform SDK stand-in stays (evr_changes()).
 
 The result is signed with your own random key (RSA-2048, self-signed), made the first time
 and saved next to the APK as <name>.signing-key.pem (keep it private), so no two people share
@@ -48,15 +50,20 @@ from cryptography.x509.oid import NameOID
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import axml  # noqa: E402
+import evr  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIB = "lib/arm64-v8a/"
 RUNTIME_FILES = ("libvrapi.so", "libopenxr_loader.so")
+# The same runtime under the name EVR-Runtime's libvrapi.so looks for (evr.py's APK)
+EVR_VRAPI = "libevr_vrapi.so"
+EVR_LOADER = "libevr_loader.so"
+EVR_RUNTIME = "libevr_runtime.so"
 # Steam Frame build only (runtime/ovrplatform_standin.c): Meta's libovrplatformloader.so needs
 # Horizon OS's Platform SDK service; without it, it throws and Echo aborts as it starts its
 # OVR provider ("Failed to launch SystemActivities").
 FRAME_RUNTIME_FILES = ("libovrplatformloader.so",)
-# nevr-runtime's APK (what the patcher downloads): its libovrplatformloader.so is the nevr
+# nevr-runtime's APK (up to EchoFrame 0.7.1 the patcher downloaded it; still works as your own APK): its libovrplatformloader.so is the nevr
 # runtime, which needs Meta's loader under this name (DT_NEEDED) and finds ovr_* there. Its
 # builds keep the nevr runtime and put the stand-in here instead.
 NEVR_PLATFORM_ORIG = "libovrplatformloader_orig.so"
@@ -131,9 +138,10 @@ class PatchError(Exception):
 def find_runtime():
     """The runtime libraries: patcher/runtime/ (release layout) or ../build/ (built from source)."""
     for d in (os.path.join(HERE, "runtime"), os.path.join(HERE, "..", "build")):
-        if all(os.path.isfile(os.path.join(d, f)) for f in RUNTIME_FILES + FRAME_RUNTIME_FILES):
+        if all(os.path.isfile(os.path.join(d, f)) for f in RUNTIME_FILES + FRAME_RUNTIME_FILES + (EVR_VRAPI,)):
             return os.path.abspath(d)
-    raise PatchError("The EchoQuestXR runtime isn't here. Put " + ", ".join(RUNTIME_FILES + FRAME_RUNTIME_FILES) +
+    raise PatchError("The EchoQuestXR runtime isn't here. Put " +
+                     ", ".join(RUNTIME_FILES + FRAME_RUNTIME_FILES + (EVR_VRAPI,)) +
                      " in patcher/runtime/, or build them: python runtime/build.py --lib-only")
 
 
@@ -151,6 +159,8 @@ def inspect(apk):
         if LIB + "libvrapi_real.so" in names:
             raise PatchError("This APK has the EchoQuestXR logger in it. Start from an original Echo VR APK.")
         vrapi = hashlib.sha256(z.read(LIB + "libvrapi.so")).hexdigest()
+        if LIB + EVR_LOADER in names:
+            return "Echo VR with EVR-Runtime (build 4987566)"
         if LIB + "libopenxr_loader.so" in names:
             return "already patched for OpenXR: it will be patched again with this runtime"
         if vrapi != META_VRAPI_SHA256:
@@ -163,6 +173,15 @@ def is_nevr(apk):
     try:
         with zipfile.ZipFile(apk) as z:
             return LIB + NEVR_PLATFORM_ORIG in z.namelist()
+    except (zipfile.BadZipFile, OSError):
+        return False
+
+
+def is_evr(apk):
+    """True for an Echo VR with EVR-Runtime in it (what evr.py makes)."""
+    try:
+        with zipfile.ZipFile(apk) as z:
+            return LIB + EVR_LOADER in z.namelist()
     except (zipfile.BadZipFile, OSError):
         return False
 
@@ -314,19 +333,76 @@ FOVEATION_ROW = {"path": "graphics|adaptiveresolution", "name": "Foveated Render
 
 
 def menu_settings(data, log=print):
-    """Echo's menu_settings.json with the Foveated Rendering row on its GRAPHICS page (after nevr's
-    Texture Resolution); unchanged if it's already there."""
+    """Echo's menu_settings.json with the Foveated Rendering row on its GRAPHICS page: nevr's, after its
+    Texture Resolution, or a page of its own at the end (the original's are GRAPHICS (1/3) to (3/3), for
+    the PC; EVR-Runtime's page is added at the end too). Unchanged if it's already there."""
     import json
     menu = json.loads(data.decode("utf-8-sig"))
     pages = [p for p in menu.get("pages", []) if p.get("name") == "GRAPHICS"]
+    if not menu.get("pages"):
+        raise PatchError("Echo's settings menu has no pages")
     if not pages:
-        raise PatchError("Echo's settings menu has no GRAPHICS page")
+        for p in menu["pages"]:   # the PC's Auto Resolution is the same setting: one row for it is enough
+            if "rows" in p:
+                p["rows"] = [r for r in p["rows"] if r.get("path") != FOVEATION_ROW["path"]]
+        pages = [{"name": "GRAPHICS", "rows": []}]
+        menu["pages"].append(pages[0])
     rows = pages[0].setdefault("rows", [])
     if any(r.get("path") == FOVEATION_ROW["path"] for r in rows):
         return data
     rows.append(dict(FOVEATION_ROW))
     log("  menu_settings.json: GRAPHICS page has Foveated Rendering (on/off, in game)")
     return json.dumps(menu, indent=4).encode("utf-8")
+
+
+def evr_changes(z, runtime, log=print, data_dir=None, frame_fixes=False, pico=False):
+    """changes() for an Echo VR with EVR-Runtime in it (evr.py; z: the open APK). EVR-Runtime's kit already
+    has the Platform SDK stand-in and the microphone change, so they stay as they are.
+
+    With data_dir (Steam Frame) two more things in EVR-Runtime's libraries change:
+    - its folder, /sdcard/Android/media/<package>/files/EVR, moves to data_dir's too. Its Rust and C++ keep
+      the length of that text beside it, so the new one has the same length: more slashes mean the same path.
+    - it installs itself only into a libr15.so whose md5 it knows, and the Frame's changes give that file
+      another one: the md5 it has for this very file becomes that of the changed one.
+    Both hold for the APK's own copy only, so the game's updater has to stay off there
+    (device.prepare_evr); a new EVR-Runtime comes with the next APK made here."""
+    out = {LIB + EVR_VRAPI: open(os.path.join(runtime, EVR_VRAPI), "rb").read(),
+           LIB + "libopenxr_loader.so": open(os.path.join(runtime, "libopenxr_loader.so"), "rb").read(),
+           "AndroidManifest.xml": axml.patch_manifest(z.read("AndroidManifest.xml"), log, pico=pico)}
+    if frame_fixes or pico:
+        menu = z.read(MENU_SETTINGS)
+        new = menu_settings(menu, log)
+        if new != menu:
+            out[MENU_SETTINGS] = new
+    r15 = original = z.read(LIB + "libr15.so")
+    if frame_fixes:
+        r15 = frame_code(r15, log)
+    if data_dir:
+        r15, n = relocate(r15, data_dir)
+        if not n:
+            raise PatchError(f"No {MEDIA_DIR} paths found to change in libr15.so")
+        log(f"  libr15.so: {n} game data path(s) now {data_dir}")
+        old, base = MEDIA_DIR[:-len(evr.PACKAGE)].encode(), data_dir.encode()
+        if not base.endswith(b"/" + evr.PACKAGE.encode()):
+            raise PatchError(f"The game data folder has to end in /{evr.PACKAGE}")
+        new = base[:-len(evr.PACKAGE)].ljust(len(old), b"/")
+        if len(new) != len(old):
+            raise PatchError(f"{data_dir} is too long for EVR-Runtime's libraries")
+        for lib in (EVR_LOADER, EVR_RUNTIME, "libovrplatformloader.so"):
+            data = z.read(LIB + lib)
+            if data.count(old) != 1:
+                raise PatchError(f"Couldn't find EVR-Runtime's folder in {lib}: this EchoFrame doesn't know this release yet")
+            out[LIB + lib] = data.replace(old, new)
+            log(f"  {lib}: its folder is in {data_dir} too")
+    if r15 != original:
+        out[LIB + "libr15.so"] = r15
+        was, now = (hashlib.md5(b).hexdigest().encode() for b in (original, r15))
+        data = out.get(LIB + EVR_RUNTIME) or z.read(LIB + EVR_RUNTIME)
+        if data.count(was) != 1:
+            raise PatchError("EVR-Runtime doesn't name this libr15.so: this EchoFrame doesn't know this release yet")
+        out[LIB + EVR_RUNTIME] = data.replace(was, now)
+        log(f"  {EVR_RUNTIME}: knows the changed libr15.so")
+    return out
 
 
 def changes(apk, runtime, log=print, data_dir=None, frame_fixes=False, standin_mic=False, pico=False):
@@ -337,6 +413,9 @@ def changes(apk, runtime, log=print, data_dir=None, frame_fixes=False, standin_m
     and FRAME_PNSOVR_PATCHES, so voice goes through the stand-in's microphone. pico: the Pico build:
     the stand-in (PICO OS has no Meta services either) and Pico's VR launch entries in the manifest;
     game data stays in /sdcard/Android/media/<package> as on a Quest."""
+    if is_evr(apk):
+        with zipfile.ZipFile(apk) as z:
+            return evr_changes(z, runtime, log, data_dir, frame_fixes, pico)
     standin = frame_fixes or standin_mic or pico
     out = {LIB + f: open(os.path.join(runtime, f), "rb").read() for f in RUNTIME_FILES}
     with zipfile.ZipFile(apk) as z:
@@ -449,7 +528,7 @@ def patch(apk, out, log=print, data_dir=None, frame=False, standin_mic=False, pi
 
 def main():
     ap = argparse.ArgumentParser(description="Patch an Echo VR Quest APK to run on OpenXR.")
-    ap.add_argument("apk", nargs="?", help="Echo VR Quest APK (default: download the newest from nevr-runtime)")
+    ap.add_argument("apk", nargs="?", help="Echo VR Quest APK (default: download the original and the current EVR-Runtime)")
     ap.add_argument("-o", "--out")
     ap.add_argument("--frame", action="store_true",
                     help=f"Steam Frame build: game data in {FRAME_DATA_DIR}, Vulkan fixes for its driver, "
@@ -459,12 +538,13 @@ def main():
     ap.add_argument("--data-dir", help="game data folder to use instead (testing)")
     ap.add_argument("--standin-mic", action="store_true",
                     help="Quest build with the Steam Frame's microphone path (Platform SDK stand-in), for testing")
+    ap.add_argument("--beta", action="store_true", help="download EVR-Runtime's beta release instead of the stable one")
     a = ap.parse_args()
     suffix = "_openxr_frame.apk" if a.frame else "_openxr_pico.apk" if a.pico else "_openxr.apk"
     if not a.apk:
         import device
         try:
-            a.apk, _ = device.download_quest_apk(progress=lambda f, t: print(f"\r{t}", end="", flush=True))
+            a.apk, _ = device.download_quest_apk(progress=lambda f, t: print(f"\r{t:<70}", end="", flush=True), beta=a.beta)
             print()
         except Exception as e:
             sys.exit(f"error: couldn't download Echo VR: {e}")
